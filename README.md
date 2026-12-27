@@ -2,7 +2,30 @@
 
 DataGuard AI is a data reliability and drift monitoring service for tabular ML pipelines. It continuously profiles incoming batches, detects schema/null/distribution/category drift, ranks likely causes, estimates downstream model impact, and persists actionable alerts.
 
-## v2: Independent held-out drift benchmark
+## v3: Detect smaller missingness shifts and separate policy violations
+
+- A two-sided Fisher exact test compares missing/present frequencies for every shared column. A statistically significant difference after Holm correction **and** a missing-rate difference of at least one percentage point triggers an alarm; the existing ten-point hard rule remains. Missingness and distribution tests share one correction family.
+- Rare unseen categories below the existing 0.5% alarm threshold become **watchlist signals**, not automatic drift alarms. An administrator can optionally declare a genuinely closed categorical vocabulary with `DATAGUARD_CATEGORY_CONTRACT='{"status":["active","inactive"]}'`. Any violation of an explicit contract is a high-priority alarm. By default, no vocabulary is presumed exhaustive.
+- High-priority schema, nonfinite-value and category-contract failures cannot be masked by averaging smaller drift scores. The dashboard shows novelty watches separately.
+- A paired comparison uses identical sampled held-out batches for both policies, with a new split and seed range. Column reorder and injections that change nothing count as non-breaking negative controls. Contracts are not used to inflate the statistical benchmark. See [benchmark card](BENCHMARK_CARD.md).
+
+```bash
+python -m scripts.compare_drift --trials 12 --extra-controls 20
+```
+
+**Paired 248-case result** ([raw results](artifacts/benchmark-v3.json)):
+
+| Metric | v2 policy | v3 policy |
+|---|---:|---:|
+| Overall sensitivity (199 changed batches) | 140/199 (70.4%) | 164/199 (82.4%) |
+| Subtle sensitivity (55 changed batches) | 0/55 | 24/55 (43.6%) |
+| Moderate sensitivity | 68/72 (94.4%) | 68/72 (94.4%) |
+| Obvious sensitivity | 72/72 (100%) | 72/72 (100%) |
+| False alarms (32 clean + 17 non-breaking controls) | 0/49 | 0/49 |
+
+All 12 subtle missingness and 12 subtle multi-change cases were detected by v3; the tiny numeric shifts and rare category changes still need better evidence or a declared data contract. These are observed results, not guarantees. The paired split differs from the historical v2 result below, so compare only within this table.
+
+## v2: Historical independent held-out drift benchmark
 
 Source '?' markers are normalized to missing values and retained as natural feature missingness. The historical v1 benchmark used identical copies for clean controls, which did not validate false alarms on naturally varying batches. v2 splits the real UCI Adult rows into disjoint reference and held-out pools. Each seeded trial samples a held-out batch; all six corruption cases at each of three severity levels are injected into that same held-out batch, never the reference. Each trial has one clean control and 18 injected variants. The resulting precision reflects that deliberately enriched corruption mix; it is not an estimate of production alert precision. Per-scenario metrics reuse the same clean controls. Samples may overlap across trials, so repeated seeds are not independent real-world observations.
 
@@ -10,7 +33,7 @@ The statistical detector now applies Holm correction across column-level tests, 
 
 Run the reproducible benchmark:
 ```bash
-python -m scripts.benchmark --trials 10
+python -m scripts.benchmark --trials 10 --policy v2
 ```
 
 Generated evidence: [artifacts/benchmark-v2.json](artifacts/benchmark-v2.json).

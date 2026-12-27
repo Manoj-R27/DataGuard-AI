@@ -90,7 +90,10 @@ try:
                 report_columns = st.columns(3)
                 report_columns[0].metric("Drift score", f"{drift.get('overall_score', 0):.3f}")
                 report_columns[1].metric("Multivariate anomaly rate", f"{drift.get('multivariate_anomaly_rate', 0):.1%}")
-                report_columns[2].metric("Flagged columns", sum(event["flagged"] for event in drift.get("columns", [])))
+                report_columns[2].metric("Flagged columns", len({event["column"] for event in drift.get("columns", []) if event["flagged"]}))
+                if drift.get("watches"):
+                    st.warning("New categories observed below the alarm threshold. Review these signals; they are not confirmed drift alarms.")
+                    st.dataframe(pd.DataFrame(drift["watches"]), width="stretch", hide_index=True)
                 detail_tabs = st.tabs(["Column drift", "Root causes", "Impact estimate"])
                 with detail_tabs[0]:
                     st.dataframe(pd.DataFrame(drift["columns"]), width="stretch", hide_index=True)

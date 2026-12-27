@@ -54,7 +54,7 @@ _root.setLevel(log_level)
 _root.handlers = [_handler]
 logger = logging.getLogger("dataguard.api")
 
-app = FastAPI(title="DataGuard AI", version="2.0.0")
+app = FastAPI(title="DataGuard AI", version="3.0.0")
 BASELINE = None
 REFERENCE_MODEL = None
 IMPACT_BASELINE = None
@@ -135,7 +135,19 @@ def ingest(batch_id: str = Query(...), file: UploadFile = File(...), session: Se
     if session.query(DataBatch).filter_by(batch_id=batch_id).first():
         raise HTTPException(409,"batch ID already exists")
     started = time.perf_counter()
-    drift = detect_drift(BASELINE, current)
+    # Optional explicit vocabulary contracts; never assume observed values
+    # are exhaustive. The admin supplies a JSON object of lists of strings.
+    try:
+        raw_contract = json.loads(os.getenv("DATAGUARD_CATEGORY_CONTRACT", "{}"))
+        if not isinstance(raw_contract, dict) or any(
+            not isinstance(v, list) or not v or any(not isinstance(item, str) for item in v)
+            for v in raw_contract.values()
+        ):
+            raise ValueError("expected a JSON object of nonempty string lists")
+        category_contract = {key: set(values) for key, values in raw_contract.items()}
+    except (ValueError, TypeError):
+        raise HTTPException(503, "invalid DATAGUARD_CATEGORY_CONTRACT configuration")
+    drift = detect_drift(BASELINE, current, allowed_categories=category_contract)
     DRIFT_LATENCY.observe(time.perf_counter() - started)
     causes = rank_root_causes(drift)
     impact = estimate_impact(REFERENCE_MODEL, IMPACT_BASELINE, current)

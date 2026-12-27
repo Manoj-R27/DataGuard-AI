@@ -126,3 +126,19 @@ def test_schema_drift_ingest_and_duplicate(monkeypatch):
         assert report["drift"]["drifted"]
         assert report["impact"]["status"]=="not_estimable"
         assert client.post("/ingest",params={"batch_id":batch_id},headers=headers,files=body).status_code==409
+
+
+def test_ingest_explicit_category_contract(monkeypatch):
+    monkeypatch.setenv("DATAGUARD_API_KEY","test-key")
+    monkeypatch.setenv("DATAGUARD_CATEGORY_CONTRACT",'{"workclass":["Private"]}')
+    batch_id=f"contract-{uuid4().hex}"
+    frame=load_baseline().sample(n=150, random_state=17).copy()
+    frame["workclass"]="Private"
+    frame.iloc[0,frame.columns.get_loc("workclass")]="Unapproved"
+    body={"file":("batch.csv",frame.to_csv(index=False).encode(),"text/csv")}
+    headers={"X-API-Key":"test-key"}
+    with TestClient(app) as client:
+        res=client.post("/ingest",params={"batch_id":batch_id},headers=headers,files=body)
+        assert res.status_code==200, res.text
+        report=client.get(f"/batches/{batch_id}/report",headers=headers).json()
+        assert any(e["kind"]=="category-contract" and e["flagged"] for e in report["drift"]["columns"])
