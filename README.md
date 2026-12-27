@@ -2,33 +2,20 @@
 
 DataGuard AI is a data reliability and drift monitoring service for tabular ML pipelines. It continuously profiles incoming batches, detects schema/null/distribution/category drift, ranks likely causes, estimates downstream model impact, and persists actionable alerts.
 
-## Why This Is Defensible
+## v2: Independent held-out drift benchmark
 
-The UCI Adult Census Income dataset is used as a clean reference snapshot. `src/simulate.py` injects labeled, controlled failures across three distinct severity tiers: **subtle**, **moderate**, and **obvious**, plus clean reference control runs. `src/evaluation.py` runs this evaluation with 20 seeded trials per severity tier per corruption type (140 total evaluations: 120 corrupted + 20 clean).
+Source '?' markers are normalized to missing values and retained as natural feature missingness. The historical v1 benchmark used identical copies for clean controls, which did not validate false alarms on naturally varying batches. v2 splits the real UCI Adult rows into disjoint reference and held-out pools. Each seeded trial samples a held-out batch; all six corruption cases at each of three severity levels are injected into that same held-out batch, never the reference. Each trial has one clean control and 18 injected variants. The resulting precision reflects that deliberately enriched corruption mix; it is not an estimate of production alert precision. Per-scenario metrics reuse the same clean controls. Samples may overlap across trials, so repeated seeds are not independent real-world observations.
 
-| Scenario / Corruption Type                 | Subtle Recall    | Moderate Recall   | Obvious Recall    | False Positive Rate | Notes on Detection Thresholds                                                                            |
-| ------------------------------------------- | ----------------- | ------------------ | ------------------ | --------------------- | ----------------------------------------------------------------------------------------------------------- |
-| **Clean Reference Control**                | —                 | —                  | —                  | **0.0%**              | 20/20 clean trials correctly identified as non-drifted (0 false positives)                                  |
-| **Null Spike (`occupation`)**              | **0.0%**          | **100.0%**         | **100.0%**         | 0.0%                  | 3% null spike is ignored (threshold is 10%); 15%+ spikes reliably caught                                    |
-| **Distribution Shift (`hours_per_week`)**  | **0.0%**          | **100.0%**         | **100.0%**         | 0.0%                  | Subtle shift (1% rows +2h) yields KS stat=0.0048, p=0.85; moderate (8% rows) yields KS p=4.7e-23            |
-| **Missing Category (`workclass`)**         | **0.0%**          | **100.0%**         | **100.0%**         | 0.0%                  | Removing rare `Without-pay` (14 rows, 0.05%) yields Chi² p=0.109; medium/dominant drops yield p < 1e-200    |
-| **Schema Drift**                            | **0.0%**          | **100.0%**         | **100.0%**         | 0.0%                  | Subtle column reordering is order-agnostic (set-based check); renamed columns caught at 100%                |
-| **Multi-Change Combined**                   | **0.0%**          | **100.0%**         | **100.0%**         | 0.0%                  | Subtle simultaneous shifts remain below individual detection thresholds; moderate/obvious caught            |
-| **New Category (`workclass`)**             | **100.0%**        | **100.0%**         | **100.0%**         | 0.0%                  | Set difference `new = right - left` flags any unseen token, acting as a strict domain boundary check         |
-| **Summary by Severity Level**              | **16.7% Recall**  | **100.0% Recall**  | **100.0% Recall**  | **0.0% FPR**          | **F1: 0.286 (Subtle) → 1.000 (Moderate/Obvious)**                                                            |
+The statistical detector now applies Holm correction across column-level tests, requires practical effect sizes (KS ≥ 0.025 for numeric and total variation ≥ 0.01 for categorical), pools rare categories for chi-square, and flags unseen-category mass ≥ 0.5%. Schema/type changes and large null-rate changes are explicit rules. The model-based anomaly rate is a separate diagnostic; the benchmark measures batch alarm sensitivity, not Isolation Forest accuracy.
 
-### Statistical Caveats & Natural Variance
-
-1. **Why Recall Drops at Subtle Severity (And Why That Is Desirable)**:
-A drift detector that fires on 1% shifts or 3% null spikes in a 30,000-row dataset would cause alert fatigue in production. The two-sample Kolmogorov-Smirnov test ($\alpha=0.01$) and Chi-square contingency test correctly differentiate subtle random variance (e.g. KS $p=0.85$, Chi² $p=0.109$) from systematic pipeline corruption.
-2. **Discrete Ties in Tabular Features**:
-In `hours_per_week`, 46.7% of all individuals work exactly 40 hours. Additive uniform shifts would cause artificial CDF divergence; row-fraction shifts accurately model operational sub-population shifts.
-3. **Zero False-Positive Rate**:
-Across repeated clean-data trials, the detector achieves 0.0% FPR, ensuring high operational confidence when an alert is raised.
-
-```text
-batch -> profile -> drift tests -> v1 root-cause heuristic -> v1 impact estimate -> alert -> database/API/dashboard
+Run the reproducible benchmark:
+```bash
+python -m scripts.benchmark --trials 10
 ```
+
+Generated evidence: [artifacts/benchmark-v2.json](artifacts/benchmark-v2.json).
+
+**Verified 10-seed benchmark:** 190 evaluations (180 injected variants and 10 clean controls). The batch alarm detected 59/60 moderate variants (98.3%), 60/60 obvious (100%), and 0/60 subtle. None of the ten held-out clean batches triggered an alarm. Overall sensitivity was 66.1% and F1 was 0.796 across the artificial mixture. Low subtle sensitivity is a documented tradeoff; no claim of universal drift detection or population-level zero false positives is made. The reference and incoming pools are disjoint, but this is still an observational dataset with simulated corruptions. Some subtle scenario changes (e.g. reordered columns) are intentionally non-breaking; sensitivity by injected scenario is not a measure of actual downstream harm. No production false-positive guarantee is implied.
 
 ## Architecture
 
@@ -38,7 +25,7 @@ batch -> profile -> drift tests -> v1 root-cause heuristic -> v1 impact estimate
 - `src/drift.py`: KS tests for numeric columns, chi-square tests for categorical columns, schema and null checks.
 - `src/multivariate_drift.py`: IsolationForest anomaly scoring across numeric and encoded categorical features.
 - `src/evaluation.py`: severity-tiered seeded evaluation (the table above) with per-severity precision/recall/F1/FPR breakdown; backs `GET /evaluation`.
-- `src/validation.py`: a simpler 30-seeded-trial evaluation without severity tiers; backs `GET /validation` and `POST /validation/run`.
+- `src/validation.py`: the same held-out benchmark restricted to obvious severity; backs `GET /validation` and `POST /validation/run`.
 - `src/root_cause.py`: intentionally simple rule-based signature matching and score ranking. It is not causal inference.
 - `src/impact_estimator.py`: intentionally simple reference logistic model; prediction-rate and Brier shifts are proxies, not production model degradation guarantees.
 - `api/`: FastAPI ingest, reports, batch history, alerts, health, and SQLAlchemy persistence.
@@ -67,7 +54,7 @@ streamlit run dashboard.py
 pytest -q
 
 ```
-To ingest a snapshot, send it as the `file` multipart upload field with `batch_id` as a query parameter. Reports are available at `GET /batches/{batch_id}/report`; alerts at `GET /alerts?severity=High`.
+To ingest a snapshot, send it as the `file` multipart upload field with `batch_id` as a query parameter and `X-API-Key`. Missing, unexpected or mistyped columns are recorded as drift rather than discarded. Incompatible reference-model inputs produce an explicit not-estimable impact result. Duplicate IDs return 409. CSV limits are 10 MB, 100,000 rows and 100 columns. Reports are available at `GET /batches/{batch_id}/report`; alerts at `GET /alerts?severity=High`.
 
 Docker Compose passes the shared API key to the API and dashboard. The scheduler is a one-shot Python job rather than a Compose service; run it with `python -m scheduler.jobs` after setting `DATAGUARD_API_URL` and `DATAGUARD_API_KEY`.
 
@@ -77,15 +64,15 @@ Docker Compose passes the shared API key to the API and dashboard. The scheduler
 | ------ | ----------------------------- | --------------------------------------------------------------------- |
 | GET    | `/health`                    | Public health check                                                   |
 | POST   | `/ingest?batch_id=...`       | Multipart `file` CSV upload; requires `X-API-Key`                     |
-| GET    | `/batches?limit=50&offset=0` | Public paginated batch history                                        |
-| GET    | `/batches/{batch_id}/report` | Public batch report, including multivariate anomaly rate              |
-| GET    | `/alerts?limit=50&offset=0`  | Public paginated alerts                                               |
+| GET    | `/batches?limit=50&offset=0` | API-key-protected paginated batch history                                        |
+| GET    | `/batches/{batch_id}/report` | API-key-protected batch report              |
+| GET    | `/alerts?limit=50&offset=0`  | API-key-protected paginated alerts                                               |
 | GET    | `/evaluation`                | Severity-tiered precision/recall/F1/FPR evaluation (20 trials/tier); requires `X-API-Key` |
-| GET    | `/validation`                | Latest cached evaluation from `src/validation.py`                     |
+| GET    | `/validation`                | API-key-protected latest evaluation                     |
 | POST   | `/validation/run`            | Runs 30 seeded trials per corruption type via `src/validation.py`; requires `X-API-Key` |
 | GET    | `/metrics`                   | Public Prometheus operational metrics                                 |
 
-Copy `.env.example` to `.env` and fill in values rather than relying on shell-specific environment setup. `DATAGUARD_API_KEY` configures mutation endpoint authentication and `LOG_LEVEL` controls application logging; `DATAGUARD_LOG_LEVEL` is retained for scheduler compatibility.
+Copy `.env.example` to `.env` and fill in values rather than relying on shell-specific environment setup. `DATAGUARD_API_KEY` configures protected ingestion, batch reports, alerts and evaluation authentication and `LOG_LEVEL` controls application logging; `DATAGUARD_LOG_LEVEL` is retained for scheduler compatibility.
 
 ## Design Decisions and Limitations
 
@@ -98,5 +85,9 @@ Python, FastAPI, Pydantic, SQLAlchemy, SQLite/Postgres, statistical testing, rig
 ## Known Limitations
 
 - Root-cause ranking is pattern matching, not causal inference.
-- Impact estimation uses a reference-model proxy, not real production model telemetry.
-- The multivariate detector is IsolationForest on a static baseline, not an online or streaming method.
+- Impact estimation uses a held-out Adult reference-model proxy, not real production model telemetry.
+- Isolation Forest uses reference-only preprocessing and a bounded content-fingerprint cache. It is a static-baseline diagnostic, not an online detector. Reported anomaly rate is not a verified probability of drift.
+
+## Operational boundaries
+
+Run locally using an API key. Uploaded batch reports are protected, but the demo is single-tenant; production deployment needs role-based access, quotas, external monitoring and a data retention policy. Avoid uploading personal or confidential datasets to a deployed demo.

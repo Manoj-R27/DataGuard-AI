@@ -37,10 +37,14 @@ def fetch_json(path, timeout=5, authenticated=False):
 
 try:
     health_response, health = fetch_json("/health")
-    batches_response, batches_data = fetch_json("/batches?limit=100")
-    alerts_response, alerts_data = fetch_json("/alerts?limit=100")
+    batches_response, batches_data = fetch_json("/batches?limit=100", authenticated=True)
+    alerts_response, alerts_data = fetch_json("/alerts?limit=100", authenticated=True)
     if not health_response.ok:
         st.error("API is not healthy. Check the service before continuing.")
+        st.stop()
+
+    if not batches_response.ok or not alerts_response.ok:
+        st.error("Set the matching DATAGUARD_API_KEY to view protected reports.")
         st.stop()
 
     batches = batches_data.get("items", [])
@@ -58,7 +62,7 @@ try:
     ingest_tab, reports_tab, validation_tab = st.tabs(["Ingest data", "Batch reports", "Detector quality"])
     with ingest_tab:
         st.subheader("Send a new batch")
-        st.caption("Upload a CSV with the same columns as the reference baseline.")
+        st.caption("Upload a CSV to detect schema differences, missing values, or distribution changes. Reports are API-key protected.")
         upload_columns = st.columns([2, 1])
         with upload_columns[0]:
             uploaded_file = st.file_uploader("CSV batch", type=["csv"], label_visibility="collapsed")
@@ -80,7 +84,7 @@ try:
             table = pd.DataFrame(batches)
             st.dataframe(table[["batch_id", "severity", "drift_score", "created_at"]], width="stretch", hide_index=True)
             selected = st.selectbox("Inspect batch", table["batch_id"].tolist())
-            report_response, report = fetch_json(f"/batches/{selected}/report")
+            report_response, report = fetch_json(f"/batches/{selected}/report", authenticated=True)
             if report_response.ok:
                 drift = report["drift"]
                 report_columns = st.columns(3)
@@ -102,13 +106,15 @@ try:
         eval_data = st.session_state.get("evaluation")
         if run_evaluation:
             with st.spinner("Running seeded detector evaluation..."):
-                eval_response, eval_data = fetch_json("/evaluation", timeout=180, authenticated=True)
+                eval_response, eval_data = fetch_json("/evaluation?trials=5", timeout=180, authenticated=True)
             if eval_response.ok:
                 st.session_state["evaluation"] = eval_data
             else:
                 st.error(eval_data.get("detail", "Evaluation could not be completed."))
                 eval_data = None
         if eval_data:
+            st.caption("Independent reference and held-out row pools; seeded held-out batches may overlap. Simulated injection sensitivity, not production guarantees.")
+            st.json(eval_data.get("benchmark_protocol", {}))
             overall = eval_data.get("overall", {})
             quality_columns = st.columns(4)
             quality_columns[0].metric("Precision", f"{overall.get('precision', 0):.1%}")

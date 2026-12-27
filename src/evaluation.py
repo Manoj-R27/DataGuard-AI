@@ -1,6 +1,7 @@
 from collections import defaultdict
 
 import pandas as pd
+from sklearn.model_selection import train_test_split
 
 from src.drift import detect_drift
 from src.simulate import SEVERITY_LEVELS, simulate_days
@@ -15,20 +16,26 @@ def calculate_metrics(tp: int, fp: int, fn: int, tn: int) -> dict:
 
 
 def evaluate_detector(reference: pd.DataFrame, trials: int = 20, severities: tuple[str, ...] = SEVERITY_LEVELS) -> dict:
+    if trials < 1 or len(reference) < 100:
+        raise ValueError("At least one trial and 100 source rows are required")
+    # One fixed reference pool, never used as an incoming control. Each trial draws
+    # a fresh seeded sample from the disjoint holdout; samples may overlap across trials.
+    ref, heldout = train_test_split(reference, test_size=.40, random_state=42)
+    sample_size = min(3000, len(heldout))
     clean_fp = clean_tn = 0
     corruption_counts = defaultdict(lambda: {"tp": 0, "fn": 0})
     severity_totals = defaultdict(lambda: {"tp": 0, "fn": 0})
     for seed in range(trials):
-        clean_frame = simulate_days(reference, seed=seed, severity="obvious")[0][1]
-        if detect_drift(reference, clean_frame).get("drifted", False):
+        clean_frame = heldout.sample(n=sample_size, random_state=seed).copy()
+        if detect_drift(ref, clean_frame, include_multivariate=False).get("drifted", False):
             clean_fp += 1
         else:
             clean_tn += 1
         for severity in severities:
-            for _, current, truth in simulate_days(reference, seed=seed, severity=severity)[1:]:
+            for _, current, truth in simulate_days(clean_frame, seed=seed, severity=severity)[1:]:
                 kind = truth["injections"][0]["kind"]
                 values = corruption_counts[(kind, severity)]
-                if detect_drift(reference, current).get("drifted", False):
+                if detect_drift(ref, current, include_multivariate=False).get("drifted", False):
                     values["tp"] += 1
                     severity_totals[severity]["tp"] += 1
                 else:
@@ -36,7 +43,7 @@ def evaluate_detector(reference: pd.DataFrame, trials: int = 20, severities: tup
                     severity_totals[severity]["fn"] += 1
 
     clean_total = clean_fp + clean_tn
-    clean_control = {"trials": clean_total, "true_negative": clean_tn, "false_positive": clean_fp, "false_positive_rate": round(clean_fp / clean_total if clean_total else 0.0, 4), "recall": round(clean_tn / clean_total if clean_total else 1.0, 4)}
+    clean_control = {"trials": clean_total, "true_negative": clean_tn, "false_positive": clean_fp, "false_positive_rate": round(clean_fp / clean_total if clean_total else 0.0, 4), "specificity": round(clean_tn / clean_total if clean_total else 1.0, 4)}
     aggregate = defaultdict(lambda: {"tp": 0, "fn": 0})
     detailed_breakdown = {}
     nested_breakdown = defaultdict(dict)
@@ -51,4 +58,4 @@ def evaluate_detector(reference: pd.DataFrame, trials: int = 20, severities: tup
     total_tp = sum(values["tp"] for values in aggregate.values())
     total_fn = sum(values["fn"] for values in aggregate.values())
     overall = {**calculate_metrics(total_tp, clean_fp, total_fn, clean_tn), "total_trials": clean_total + total_tp + total_fn}
-    return {"trials_per_type": trials, "breakdown": detailed_breakdown, "severities": list(severities), "by_corruption_and_severity": dict(nested_breakdown), "by_severity": by_severity, "clean_control": clean_control, "overall": overall}
+    return {"benchmark_protocol": {"reference_rows":len(ref),"heldout_pool_rows":len(heldout),"batch_rows":sample_size,"source":"disjoint reference and heldout rows; resampling overlaps across seeds; injections simulated","detector":"univariate batch alarms only"}, "trials_per_type": trials, "breakdown": detailed_breakdown, "severities": list(severities), "by_corruption_and_severity": dict(nested_breakdown), "by_severity": by_severity, "clean_control": clean_control, "overall": overall}

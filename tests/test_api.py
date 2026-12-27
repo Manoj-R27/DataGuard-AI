@@ -17,7 +17,7 @@ def test_ingest_and_report(tmp_path, monkeypatch):
     with TestClient(app) as client:
         response = client.post("/ingest", params={"batch_id": batch_id}, headers={"X-API-Key": "test-key"}, files={"file": ("batch.csv", path.read_bytes(), "text/csv")})
         assert response.status_code == 200
-        assert client.get(f"/batches/{batch_id}/report").status_code == 200
+        assert client.get(f"/batches/{batch_id}/report",headers={"X-API-Key":"test-key"}).status_code == 200
 
 
 def test_protected_endpoints_reject_missing_api_key(monkeypatch):
@@ -40,22 +40,20 @@ def test_evaluation_authorized(monkeypatch):
         assert res.json()["overall"]["precision"] == 1.0
 
 
-def test_open_endpoints_do_not_require_api_key():
+def test_reports_require_api_key(monkeypatch):
+    monkeypatch.setenv("DATAGUARD_API_KEY","test-key")
     with TestClient(app) as client:
-        assert client.get("/health").status_code == 200
-        batches_res = client.get("/batches")
-        assert batches_res.status_code == 200
-        assert "items" in batches_res.json()
-        assert "total" in batches_res.json()
-        alerts_res = client.get("/alerts")
-        assert alerts_res.status_code == 200
-        assert "items" in alerts_res.json()
-        assert "total" in alerts_res.json()
+        assert client.get("/health").status_code==200
+        assert client.get("/batches").status_code==401
+        assert client.get("/alerts").status_code==401
+        assert client.get("/validation").status_code==401
+        assert client.get("/batches",headers={"X-API-Key":"test-key"}).status_code==200
 
 
-def test_pagination_batches_and_alerts():
+def test_pagination_batches_and_alerts(monkeypatch):
+    monkeypatch.setenv("DATAGUARD_API_KEY","test-key")
     with TestClient(app) as client:
-        batches_resp = client.get("/batches?limit=10&offset=0")
+        batches_resp = client.get("/batches?limit=10&offset=0",headers={"X-API-Key":"test-key"})
         assert batches_resp.status_code == 200
         data = batches_resp.json()
         assert "items" in data
@@ -64,7 +62,7 @@ def test_pagination_batches_and_alerts():
         assert data["offset"] == 0
         assert isinstance(data["items"], list)
 
-        alerts_resp = client.get("/alerts?limit=5&offset=0")
+        alerts_resp = client.get("/alerts?limit=5&offset=0",headers={"X-API-Key":"test-key"})
         assert alerts_resp.status_code == 200
         alerts_data = alerts_resp.json()
         assert "items" in alerts_data
@@ -113,3 +111,18 @@ def test_structured_logging_formatter():
     assert "timestamp" in parsed
 
 
+
+
+def test_schema_drift_ingest_and_duplicate(monkeypatch):
+    monkeypatch.setenv("DATAGUARD_API_KEY","test-key")
+    batch_id=f"schema-{uuid4().hex}"
+    frame=load_baseline().head(150).drop(columns=["hours_per_week"])
+    body={"file":("batch.csv",frame.to_csv(index=False).encode(),"text/csv")}
+    headers={"X-API-Key":"test-key"}
+    with TestClient(app) as client:
+        response=client.post("/ingest",params={"batch_id":batch_id},headers=headers,files=body)
+        assert response.status_code==200, response.text
+        report=client.get(f"/batches/{batch_id}/report",headers=headers).json()
+        assert report["drift"]["drifted"]
+        assert report["impact"]["status"]=="not_estimable"
+        assert client.post("/ingest",params={"batch_id":batch_id},headers=headers,files=body).status_code==409

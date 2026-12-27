@@ -10,6 +10,8 @@ from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Respon
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 from prometheus_fastapi_instrumentator import Instrumentator
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
+from sklearn.model_selection import train_test_split
 from src.alerts import build_alert
 from src.data_loader import COLUMNS, load_baseline
 from src.drift import detect_drift
@@ -52,9 +54,10 @@ _root.setLevel(log_level)
 _root.handlers = [_handler]
 logger = logging.getLogger("dataguard.api")
 
-app = FastAPI(title="DataGuard AI", version="1.0.0")
+app = FastAPI(title="DataGuard AI", version="2.0.0")
 BASELINE = None
 REFERENCE_MODEL = None
+IMPACT_BASELINE = None
 LATEST_VALIDATION = None
 LATEST_EVALUATION = None
 BATCHES_INGESTED = Counter("dataguard_batches_ingested_total", "Total batches ingested")
@@ -66,11 +69,12 @@ init_db()
 
 @app.on_event("startup")
 def startup():
-    global BASELINE, REFERENCE_MODEL
+    global BASELINE, REFERENCE_MODEL, IMPACT_BASELINE
     init_db()
     try:
         BASELINE = load_baseline()
-        REFERENCE_MODEL = fit_reference_model(BASELINE)
+        train, IMPACT_BASELINE = train_test_split(BASELINE, test_size=.25, random_state=42, stratify=BASELINE["income"])
+        REFERENCE_MODEL = fit_reference_model(train)
     except Exception:
         BASELINE = None
         REFERENCE_MODEL = None
@@ -87,9 +91,9 @@ def require_api_key(x_api_key: str | None = Header(default=None)):
         raise HTTPException(401, "missing or invalid X-API-Key")
 
 @app.get("/health")
-def health(): return {"status": "ok", "service": "dataguard-ai"}
+def health(): return {"status": "ok" if BASELINE is not None and REFERENCE_MODEL is not None else "degraded", "service": "dataguard-ai"}
 
-@app.get("/validation")
+@app.get("/validation", dependencies=[Depends(require_api_key)])
 def validation():
     if LATEST_VALIDATION is None:
         raise HTTPException(404, "validation has not been run; POST /validation/run first")
@@ -118,49 +122,53 @@ def ingest(batch_id: str = Query(...), file: UploadFile = File(...), session: Se
     if BASELINE is None or REFERENCE_MODEL is None:
         raise HTTPException(503, "reference model is not initialized")
     try:
-        current = pd.read_csv(BytesIO(file.file.read()))
+        payload = file.file.read(10_000_001)
+        if len(payload)>10_000_000:
+            raise HTTPException(413,"CSV exceeds 10 MB")
+        current = pd.read_csv(BytesIO(payload))
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(422, f"uploaded file is not a parseable CSV: {exc}") from exc
-    missing = [column for column in COLUMNS if column not in current.columns]
-    unexpected = [column for column in current.columns if column not in COLUMNS]
-    if missing or unexpected:
-        details = []
-        if missing:
-            details.append(f"missing columns: {', '.join(missing)}")
-        if unexpected:
-            details.append(f"unexpected columns: {', '.join(unexpected)}")
-        raise HTTPException(422, "uploaded CSV has invalid columns; " + "; ".join(details))
+    if current.empty or len(current)>100_000 or len(current.columns)>100:
+        raise HTTPException(422,"CSV must contain 1–100,000 rows and at most 100 columns")
+    if session.query(DataBatch).filter_by(batch_id=batch_id).first():
+        raise HTTPException(409,"batch ID already exists")
     started = time.perf_counter()
     drift = detect_drift(BASELINE, current)
     DRIFT_LATENCY.observe(time.perf_counter() - started)
     causes = rank_root_causes(drift)
-    impact = estimate_impact(REFERENCE_MODEL, BASELINE, current)
+    impact = estimate_impact(REFERENCE_MODEL, IMPACT_BASELINE, current)
     alert = build_alert(drift, causes, impact)
     record = DataBatch(batch_id=batch_id, status="processed", drift_score=drift["overall_score"], severity=alert["severity"], report={"batch_id": batch_id, "drift": drift, "root_causes": causes, "impact": impact, "alert": alert})
     session.add(record)
     for column, value in profile_batch(current).items(): session.add(ColumnProfile(batch_id=batch_id, column_name=column, profile=value))
     for event in drift["columns"]: session.add(DriftEvent(batch_id=batch_id, event=event))
     if alert["severity"] != "Low": session.add(Alert(batch_id=batch_id, severity=alert["severity"], payload=alert))
-    session.commit(); session.refresh(record)
+    try:
+        session.commit(); session.refresh(record)
+    except IntegrityError as exc:
+        session.rollback()
+        raise HTTPException(409,"batch ID already exists") from exc
     LATEST_DRIFT_SCORE.set(drift["overall_score"])
     BATCHES_INGESTED.inc()
     ALERTS_BY_SEVERITY.labels(severity=alert["severity"]).inc()
     logger.info("Batch ingested", extra={"batch_id": batch_id, "severity": alert["severity"]})
     return {"id": record.id, "batch_id": batch_id, "status": record.status, "drifted": drift["drifted"], "severity": alert["severity"]}
 
-@app.get("/batches")
+@app.get("/batches", dependencies=[Depends(require_api_key)])
 def batches(limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0), session: Session = Depends(db)):
     total = session.query(DataBatch).count()
     items = session.query(DataBatch).order_by(DataBatch.created_at.desc()).offset(offset).limit(limit).all()
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 
-@app.get("/batches/{batch_id}/report")
+@app.get("/batches/{batch_id}/report", dependencies=[Depends(require_api_key)])
 def report(batch_id: str, session: Session = Depends(db)):
     record = session.query(DataBatch).filter_by(batch_id=batch_id).first()
     if not record: raise HTTPException(404, "batch not found")
     return record.report
 
-@app.get("/alerts")
+@app.get("/alerts", dependencies=[Depends(require_api_key)])
 def alerts(severity: str | None = None, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0), session: Session = Depends(db)):
     query = session.query(Alert)
     if severity: query = query.filter_by(severity=severity)

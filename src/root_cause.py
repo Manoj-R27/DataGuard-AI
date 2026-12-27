@@ -6,5 +6,6 @@ def rank_root_causes(drift_report: dict) -> list[dict]:
 def _signature(event):
     if event["kind"] == "null-spike": return "null-rate spike"
     if event["kind"] == "schema-drift": return "schema change"
+    if event["kind"] == "invalid-value": return "nonfinite numeric value"
     if event["kind"] == "categorical-shift": return "new or missing category"
     return "numeric distribution shift"

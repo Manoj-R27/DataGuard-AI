@@ -1,29 +1,80 @@
+"""Batch-level drift detection with effect sizes and Holm family-wise correction."""
 import numpy as np
 import pandas as pd
 from scipy.stats import chi2_contingency, ks_2samp
 from src.multivariate_drift import multivariate_anomaly_rate
 
 
-def detect_drift(reference: pd.DataFrame, current: pd.DataFrame, alpha: float = .01) -> dict:
-    events = []
+def holm_adjust(p_values):
+    values = np.asarray(p_values, dtype=float)
+    if not len(values):
+        return values
+    order = np.argsort(values)
+    adjusted = np.empty(len(values))
+    adjusted[order] = np.minimum(1., np.maximum.accumulate(values[order] * (len(values) - np.arange(len(values)))))
+    return adjusted
+
+
+def detect_drift(reference: pd.DataFrame, current: pd.DataFrame, alpha: float = .01,
+                 include_multivariate=True) -> dict:
+    if reference.empty or current.empty:
+        raise ValueError("Reference and incoming batches must contain rows")
+    if not 0 < alpha < 1:
+        raise ValueError("alpha must lie between 0 and 1")
+    events, statistical = [], []
     for column in sorted(set(reference.columns) | set(current.columns)):
         if column not in reference or column not in current:
-            events.append(_event(column, "schema-drift", 1.0, True, "column missing from one batch")); continue
+            events.append(_event(column, "schema-drift", 1.0, True, "missing or unexpected column"))
+            continue
         left, right = reference[column], current[column]
         null_delta = abs(left.isna().mean() - right.isna().mean())
         if null_delta >= .10:
-            events.append(_event(column, "null-spike", null_delta, True, "null-rate delta"))
-        if pd.api.types.is_numeric_dtype(left) and pd.api.types.is_numeric_dtype(right):
-            stat, p = ks_2samp(left.dropna(), right.dropna())
-            events.append(_event(column, "distribution-shift", float(stat), bool(p < alpha), f"KS p={p:.5g}"))
+            events.append(_event(column, "null-spike", null_delta, True, "absolute null-rate change"))
+        numeric = pd.api.types.is_numeric_dtype(left)
+        if numeric != pd.api.types.is_numeric_dtype(right) and right.notna().any():
+            events.append(_event(column, "schema-drift", 1., True, "numeric/categorical type changed"))
+            continue
+        if not left.notna().any() or not right.notna().any():
+            continue
+        if numeric:
+            l = left.dropna().to_numpy(dtype=float); r = right.dropna().to_numpy(dtype=float)
+            if not np.isfinite(l).all() or not np.isfinite(r).all():
+                events.append(_event(column, "invalid-value", 1., True, "nonfinite numeric value"))
+                continue
+            stat, p = ks_2samp(l, r)
+            event = _event(column, "distribution-shift", stat, False, f"KS p={p:.5g}")
+            min_effect = .025
         else:
-            categories = sorted(set(left.dropna().astype(str)) | set(right.dropna().astype(str)))
-            table = pd.DataFrame({"reference": left.astype(str).value_counts(), "current": right.astype(str).value_counts()}).fillna(0)
-            _, p, _, _ = chi2_contingency(table + 0.5)
-            new = set(right.dropna().astype(str)) - set(left.dropna().astype(str))
-            events.append(_event(column, "categorical-shift", float(1 - p), bool(p < alpha or new), f"chi-square p={p:.5g}; new={len(new)}"))
+            lc = left.dropna().astype(str).value_counts()
+            rc = right.dropna().astype(str).value_counts()
+            table = pd.concat([lc.rename("reference"), rc.rename("current")], axis=1).fillna(0)
+            normalized = table / table.sum()
+            stat = float((normalized.reference - normalized.current).abs().sum() / 2)
+            # Pool sparse levels before Pearson chi-square to avoid tiny expected counts.
+            rare = table.sum(axis=1) * min(table.sum()) / table.to_numpy().sum() < 5
+            if rare.any():
+                pooled = table[rare].sum().to_numpy().reshape(1, 2)
+                counts = np.vstack([table[~rare].to_numpy(), pooled])
+            else:
+                counts = table.to_numpy()
+            _, p, _, _ = chi2_contingency(counts, correction=False) if len(counts) > 1 else (0.,1.,0,None)
+            unseen = float(rc[~rc.index.isin(lc.index)].sum() / rc.sum())
+            event = _event(column, "categorical-shift", stat, unseen >= .005,
+                           f"chi-square p={p:.5g}; unseen fraction={unseen:.4f}")
+            min_effect = .01
+        event["p_value"] = float(p)
+        event["minimum_effect"] = min_effect
+        statistical.append(event)
+        events.append(event)
+    for event, adjusted in zip(statistical, holm_adjust([e["p_value"] for e in statistical])):
+        event["adjusted_p_value"] = float(adjusted)
+        event["flagged"] = bool(event["flagged"] or (adjusted < alpha and event["score"] >= event["minimum_effect"]))
     flagged = [event for event in events if event["flagged"]]
-    return {"overall_score": float(np.mean([event["score"] for event in flagged])) if flagged else 0.0, "drifted": bool(flagged), "columns": events, "multivariate_anomaly_rate": multivariate_anomaly_rate(reference, current)}
+    return {"overall_score": float(np.mean([event["score"] for event in flagged])) if flagged else 0.0,
+            "drifted": bool(flagged), "columns": events,
+            "multivariate_anomaly_rate": multivariate_anomaly_rate(reference, current) if include_multivariate else None,
+            "statistical_policy":{"alpha":alpha,"correction":"Holm","numeric_min_ks":.025,
+                                  "categorical_min_tv":.01,"unseen_category_min_fraction":.005,"null_delta":.10}}
 
 
 def _event(column, kind, score, flagged, detail):

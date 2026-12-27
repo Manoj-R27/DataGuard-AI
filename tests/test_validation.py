@@ -11,22 +11,12 @@ def test_validation_metrics_are_computed_from_confusion_counts():
     assert result["false_positive_rate"] == pytest.approx(0.2)
 
 
-def test_validation_breakdown_uses_seeded_trials(monkeypatch):
-    calls = []
-
-    def fake_simulate(reference, seed):
-        calls.append(seed)
-        return [
-            ("clean", reference, {"injections": []}),
-            ("changed", reference, {"injections": [{"kind": "test-change", "columns": ["x"]}]}),
-        ]
-
-    def fake_detect(reference, current):
-        return {"drifted": current is not reference}
-
-    monkeypatch.setattr("src.validation.simulate_days", fake_simulate)
-    monkeypatch.setattr("src.validation.detect_drift", fake_detect)
-    result = evaluate_detector(object(), trials=3)
-    assert calls == [0, 1, 2]
-    assert result["breakdown"]["clean"]["true_negative"] == 3
-    assert result["breakdown"]["test-change"]["false_negative"] == 3
+def test_validation_delegates_to_heldout_benchmark(monkeypatch):
+    calls=[]
+    def benchmark(frame, trials, severities):
+        calls.append((frame,trials,severities))
+        return {"trials":trials}
+    monkeypatch.setattr("src.evaluation.evaluate_detector",benchmark)
+    frame=object()
+    assert evaluate_detector(frame,trials=3)=={"trials":3}
+    assert calls==[(frame,3,("obvious",))]

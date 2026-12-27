@@ -25,18 +25,6 @@ def _metrics(true_positive, false_positive, false_negative, true_negative):
 
 
 def evaluate_detector(reference, trials: int = TRIALS) -> dict:
-    counts = defaultdict(lambda: [0, 0, 0, 0])
-    for seed in range(trials):
-        for _, current, truth in simulate_days(reference, seed=seed):
-            kind = "clean" if not truth["injections"] else truth["injections"][0]["kind"]
-            expected = bool(truth["injections"])
-            detected = detect_drift(reference, current)["drifted"]
-            index = 0 if expected and detected else 1 if not expected and detected else 2 if expected else 3
-            counts[kind][index] += 1
-
-    breakdown = {}
-    totals = [0, 0, 0, 0]
-    for kind, values in sorted(counts.items()):
-        breakdown[kind] = _metrics(*values)
-        totals = [left + right for left, right in zip(totals, values)]
-    return {"trials_per_type": trials, "breakdown": breakdown, "overall": _metrics(*totals)}
+    """Legacy endpoint now uses the same held-out protocol at obvious severity."""
+    from src.evaluation import evaluate_detector as benchmark
+    return benchmark(reference, trials=trials, severities=("obvious",))
